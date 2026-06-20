@@ -49,6 +49,11 @@ class Gr00tN1d7Config(PretrainedConfig):
     use_flash_attention: bool = True
     load_bf16: bool = False  # Enable BF16 loading
     backbone_trainable_params_fp32: bool = True
+    use_depth_mrope: bool = False  # Fold per-patch depth into the temporal MRoPE axis
+    depth_min: float = 0.2  # meters; depth clipped to [depth_min, depth_max] before encoding
+    depth_max: float = 5.0
+    depth_scale: float = 32.0  # max temporal-axis offset added for the nearest depth
+    depth_mode: str = "inverse"  # "inverse" (disparity, finer near-field) or "metric"
 
     ### Processing parameters
     image_crop_size: tuple[int, int] | None = (230, 230)

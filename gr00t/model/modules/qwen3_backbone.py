@@ -18,6 +18,8 @@ import logging
 import torch
 from transformers.feature_extraction_utils import BatchFeature
 
+from gr00t.model.modules.depth_mrope import get_rope_index_with_depth
+
 
 logger = logging.getLogger(__name__)
 
@@ -43,6 +45,7 @@ class Qwen3Backbone(torch.nn.Module):
         load_bf16: bool = False,
         tune_top_llm_layers: int = 0,
         trainable_params_fp32: bool = False,
+        use_depth_mrope: bool = False,
         transformers_loading_kwargs: dict = {},
     ):
         """
@@ -51,6 +54,10 @@ class Qwen3Backbone(torch.nn.Module):
             model_name: nvidia/Cosmos-Reason2-2B
             tune_llm: whether to tune the LLM model (default: False)
             tune_visual: whether to tune the visual model (default: False)
+            use_depth_mrope: when True, fold per-patch depth (passed as
+                ``depth_token_pos`` in the batch) into the temporal MRoPE axis of
+                image tokens. Has no effect unless ``depth_token_pos`` is provided,
+                and an all-zero offset reproduces the baseline exactly.
         """
         if not _QWEN3VL_AVAILABLE:
             raise ImportError(
@@ -88,6 +95,7 @@ class Qwen3Backbone(torch.nn.Module):
             self.model.language_model.layers.pop(-1)
 
         self.select_layer = select_layer
+        self.use_depth_mrope = use_depth_mrope
         self.set_trainable_parameters(tune_llm, tune_visual, tune_top_llm_layers)
         if load_bf16 and trainable_params_fp32:
             # cast trainable parameters to fp32
@@ -139,11 +147,26 @@ class Qwen3Backbone(torch.nn.Module):
         self.set_frozen_modules_to_eval_mode()
         # 0. Set frozen module to eval
         keys_to_use = ["input_ids", "attention_mask", "pixel_values", "image_grid_thw"]
-        vl_input = {k: vl_input[k] for k in keys_to_use}
-        outputs = self.model(**vl_input, output_hidden_states=True)
+        model_inputs = {k: vl_input[k] for k in keys_to_use}
+
+        # Depth-aware MRoPE: fold per-patch depth into the temporal axis of image
+        # tokens by precomputing position_ids, which bypasses the model's internal
+        # get_rope_index (it only runs when position_ids is None).
+        depth_token_pos = vl_input.get("depth_token_pos", None)
+        if self.use_depth_mrope and depth_token_pos is not None:
+            position_ids, _ = get_rope_index_with_depth(
+                self.model.model,
+                input_ids=model_inputs["input_ids"],
+                image_grid_thw=model_inputs["image_grid_thw"],
+                attention_mask=model_inputs["attention_mask"],
+                depth_token_pos=depth_token_pos,
+            )
+            model_inputs["position_ids"] = position_ids
+
+        outputs = self.model(**model_inputs, output_hidden_states=True)
         outputs = outputs.hidden_states[-1]
-        image_mask = vl_input["input_ids"] == self.model.config.image_token_id
-        attention_mask = vl_input["attention_mask"] == 1
+        image_mask = model_inputs["input_ids"] == self.model.config.image_token_id
+        attention_mask = model_inputs["attention_mask"] == 1
         return BatchFeature(
             data={
                 "backbone_features": outputs,

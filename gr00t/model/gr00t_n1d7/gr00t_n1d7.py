@@ -537,6 +537,7 @@ class Gr00tN1d7(PreTrainedModel):
             load_bf16=config.load_bf16,
             tune_top_llm_layers=config.tune_top_llm_layers,
             trainable_params_fp32=config.backbone_trainable_params_fp32,
+            use_depth_mrope=config.use_depth_mrope,
             transformers_loading_kwargs=transformers_loading_kwargs,
         )
 
@@ -548,6 +549,11 @@ class Gr00tN1d7(PreTrainedModel):
             model_name=config.model_name,
             model_type=config.backbone_model_type,
             transformers_loading_kwargs=transformers_loading_kwargs,
+            use_depth_mrope=config.use_depth_mrope,
+            depth_min=config.depth_min,
+            depth_max=config.depth_max,
+            depth_scale=config.depth_scale,
+            depth_mode=config.depth_mode,
         )
 
     def prepare_input(self, inputs: dict) -> Tuple[BatchFeature, BatchFeature]:
