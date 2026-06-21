@@ -72,20 +72,37 @@ def depth_to_offsets(
 ):
     """Map per-cell depth to integer temporal-axis offsets in ``[0, depth_scale]``.
 
-    ``mode="inverse"`` (disparity) gives near objects finer resolution; ``"metric"``
-    spaces offsets linearly in meters. Invalid cells map to 0 (the baseline offset).
+    Modes (all map *closer -> larger offset*):
+      - ``"metric"``: depth in meters, clipped to ``[depth_min, depth_max]``, linear.
+      - ``"inverse"``: metric depth, disparity-spaced (finer near-field). ``depth_min/max``
+        are the metric clip bounds.
+      - ``"relative"``: scaleless *closeness* input (e.g. Depth Anything V2 disparity, where
+        larger = closer), per-image min-max normalized. ``depth_min/max`` are ignored.
+
+    Invalid cells map to 0 (the baseline offset).
     """
-    d = cell_depth.clamp(depth_min, depth_max)
     if mode == "metric":
+        d = cell_depth.clamp(depth_min, depth_max)
         norm = (d - depth_min) / (depth_max - depth_min)
     elif mode == "inverse":
+        d = cell_depth.clamp(depth_min, depth_max)
         inv = 1.0 / d
         inv_min, inv_max = 1.0 / depth_max, 1.0 / depth_min
         norm = (inv - inv_min) / (inv_max - inv_min)  # near -> 1, far -> 0
+    elif mode == "relative":
+        # Scaleless input (larger = closer); normalize over this image's valid cells.
+        if valid.any():
+            vals = cell_depth[valid]
+            lo, hi = vals.min(), vals.max()
+            norm = (cell_depth - lo) / (hi - lo + 1e-6)
+        else:
+            norm = torch.zeros_like(cell_depth)
     else:
-        raise ValueError(f"Unknown depth mode {mode!r}; expected 'inverse' or 'metric'.")
+        raise ValueError(
+            f"Unknown depth mode {mode!r}; expected 'inverse', 'metric', or 'relative'."
+        )
 
-    offsets = torch.round(norm * depth_scale).long()
+    offsets = torch.round(norm.clamp(0.0, 1.0) * depth_scale).long()
     offsets = offsets.masked_fill(~valid, 0)
     return offsets
 

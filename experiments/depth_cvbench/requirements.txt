@@ -1,0 +1,9 @@
+# Extra deps for the depth-MRoPE CV-Bench probe (install into the project venv with
+# `uv pip install -r experiments/depth_cvbench/requirements.txt`).
+# transformers>=4.57 is already provided by the main project.
+peft>=0.13
+datasets>=2.19
+h5py>=3.10          # reading Hypersim .hdf5 depth/segmentation
+accelerate>=0.34    # multi-GPU launch via torchrun
+# Depth Anything V2 is loaded through transformers AutoModelForDepthEstimation
+# (model: depth-anything/Depth-Anything-V2-Large-hf) — no extra package required.

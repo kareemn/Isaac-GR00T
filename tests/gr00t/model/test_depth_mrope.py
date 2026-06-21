@@ -139,6 +139,22 @@ def test_depth_to_offsets_bounds_and_monotonicity():
     assert torch.equal(off_inv, torch.zeros_like(off_inv))
 
 
+def test_depth_to_offsets_relative_mode():
+    # Scaleless disparity-like input (larger = closer); depth_min/max ignored.
+    cell = torch.tensor([[0.0, 5.0, 10.0]])  # far .. near
+    valid = torch.ones_like(cell, dtype=torch.bool)
+    off = depth_to_offsets(cell, valid, 0.2, 5.0, 64, mode="relative")
+    # per-image min-max: farthest -> 0, nearest -> depth_scale
+    assert off[0, 0].item() == 0
+    assert off[0, 2].item() == 64
+    assert 0 <= off[0, 1].item() <= 64
+    # closer -> larger offset
+    assert off[0, 2] > off[0, 1] > off[0, 0]
+    # all-invalid -> zeros, no NaN
+    off_bad = depth_to_offsets(cell, torch.zeros_like(valid), 0.2, 5.0, 64, mode="relative")
+    assert torch.equal(off_bad, torch.zeros_like(off_bad))
+
+
 def test_build_depth_token_pos_order_and_length():
     # Two images with different grids; offsets concatenated in image then row-major order.
     grid = torch.tensor([[1, 16, 16], [1, 8, 8]])
