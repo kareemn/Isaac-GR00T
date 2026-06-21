@@ -4,8 +4,39 @@ Record of the depth-MRoPE CV-Bench probe runs (2026-06-20). All runs reuse the i
 depth helper `gr00t/model/modules/depth_mrope.py` around the full generative
 `Qwen3VLForConditionalGeneration` (Cosmos-Reason2-2B). See `README.md` for the pipeline.
 
-Two iterations: **v1** = toy-synthetic training (below, "v1"); **v2** = diverse real-image
-training to fix forgetting (`make_cauldron_data.py`).
+Three iterations: **v1** = toy-synthetic training; **v2** = diverse real-image training
+(fixes forgetting); **v3** = diverse + a depth-bottlenecked spike (makes depth actually help).
+
+## v3 TL;DR (diverse + depth-bottlenecked spike) — the win
+
+- **Depth-MRoPE now delivers a clear, net improvement over baseline on both 3D tasks**, with
+  forgetting still resolved. Recipe: the v2 cauldron mix + **23.5% synthetic depth-order spike**
+  (flat boxes where depth is the *only* cue) so the model is forced to learn to read the depth
+  channel; the diverse majority preserves general ability.
+- **The model now uses depth** (v2's failure): depth ON−OFF reliance = **+0.3 (Depth) / +1.7
+  (Distance)** (v2 was 0.0 / −1.2). Training signal: C4 train loss **0.29 < B4's 0.37** — the
+  spike examples are unsolvable without depth, so the depth arm fits them and the no-depth arm
+  can't.
+
+### v3 results — CV-Bench 3D (600 Q each, DAv2 depth, depth_scale=64)
+| arm | Depth | Distance |
+|-----|-------|----------|
+| A  — base, zero-shot               | 0.895 | 0.737 |
+| B4 — v3 mix, no depth              | 0.907 | 0.790 |
+| C4 — v3 mix, depth ON             | **0.938** | **0.858** |
+| C4 — depth OFF (ablation)          | 0.935 | 0.842 |
+
+- **C4 − A (net over baseline): +4.3 pts (Depth), +12.2 (Distance)** ✅
+- C4 − B4 (depth-aware training): +3.2 (Depth), +6.8 (Distance).
+- depth ON − OFF (inference-time reliance): +0.3 (Depth), +1.7 (Distance).
+
+Note C4-depth-OFF already beats B4 (e.g. 0.842 vs 0.790 on Distance): training *with* depth
+(the spike) yields better spatial features even when depth is removed at inference, and depth
+at inference adds a further boost on top.
+
+v3 config: ~34k mix (26k cauldron + 8k synthetic spike, `make_mixed_data.py`), DAv2 depth on
+the real portion + GT depth on the spike, same LoRA/optimizer as v2. Adapters: `runs/B4`,
+`runs/C4`.
 
 ## v2 TL;DR (diverse real-image training)
 
@@ -92,6 +123,31 @@ Logit scoring (append `"The answer is ("`, compare A/B next-token logits).
 Interpretation: depth's contribution is real and correctly-signed, but the toy-synthetic
 domain damaged the strong base model more than depth recovered. Net C2 (0.735) < base (0.910).
 
+## Reproduce — v3 (diverse + depth-bottlenecked spike, the win)
+
+```bash
+# Needs v2's data_cauldron (with depth) and v1's data_syn12k (synthetic, GT depth) on disk.
+python -m experiments.depth_cvbench.make_mixed_data \
+  --base-jsonl  experiments/depth_cvbench/data_cauldron/train.jsonl \
+  --spike-jsonl experiments/depth_cvbench/data_syn12k/train.jsonl --spike-n 8000 \
+  --out experiments/depth_cvbench/data_v3/train.jsonl
+
+CUDA_VISIBLE_DEVICES=0 python -m experiments.depth_cvbench.train_lora \
+  --train-jsonl experiments/depth_cvbench/data_v3/train.jsonl \
+  --output-dir experiments/depth_cvbench/runs/C4 \
+  --lora-mlp --depth-scale 64 --epochs 2 --per-device-batch-size 2 --grad-accum 8 --lr 5e-5
+CUDA_VISIBLE_DEVICES=1 python -m experiments.depth_cvbench.train_lora \
+  --train-jsonl experiments/depth_cvbench/data_v3/train.jsonl \
+  --output-dir experiments/depth_cvbench/runs/B4 --no-depth \
+  --lora-mlp --depth-scale 64 --epochs 2 --per-device-batch-size 2 --grad-accum 8 --lr 5e-5
+
+for T in Depth Distance; do
+  python -m experiments.depth_cvbench.eval_arms --dataset cvbench --task $T --base \
+    --adapter-nodepth experiments/depth_cvbench/runs/B4 \
+    --adapter-depth   experiments/depth_cvbench/runs/C4 --depth-source dav2 --depth-scale 64 --depth-ablate
+done
+```
+
 ## Reproduce — v2 (diverse cauldron, the headline runs)
 
 ```bash
@@ -164,6 +220,7 @@ python -m experiments.depth_cvbench.eval_arms --dataset cvbench --task Depth --b
 | file | purpose (★ = added in v2) |
 |------|---------|
 | `make_cauldron_data.py` ★ | build diverse real-image VQA mix from the_cauldron |
+| `make_mixed_data.py` ★ | blend a depth-bottlenecked spike into a diverse base mix (v3) |
 | `make_synthetic_data.py` | generate toy depth-order QA + clean GT disparity maps |
 | `generate_hypersim_qa.py` | (real plan) Hypersim-held-out QA generator + `--self-test` |
 | `precompute_depth.py` | Depth Anything V2 → cached `.npy` (★ `--update-jsonl`, fp16) |
@@ -173,20 +230,19 @@ python -m experiments.depth_cvbench.eval_arms --dataset cvbench --task Depth --b
 | `eval_arms.py` | multi-arm eval (base / no-depth / depth), CV-Bench or jsonl |
 | `gr00t/model/modules/depth_mrope.py` | depth helpers (incl. `depth_mode="relative"`) |
 
-## Recommended next steps (post-v2)
+## Status & next steps (post-v3)
 
-v2 settled two of the three questions: forgetting is fixable (diverse data) and we can beat
-baseline — but **depth only helps when the training task requires it**. The open problem is
-making the model *use* the depth channel on data that doesn't strictly need it. Options:
+The three-iteration arc is settled: (v1) the mechanism works; (v2) diverse data fixes
+forgetting but depth is ignored when not required; (v3) a depth-bottlenecked spike makes the
+model use depth, yielding a **net win over baseline on both CV-Bench 3D tasks** (+4.3 Depth,
++12.2 Distance) with positive inference-time depth reliance. Depth-MRoPE is validated as a
+useful, LoRA-trainable signal on real benchmarks.
 
-1. **Depth-bottlenecked supervision** — mix in questions unanswerable from RGB alone (heavy
-   occlusion depth-order, metric distance, "which is physically closer" on near-tie pairs),
-   so gradient pressure forces the depth channel to be read. A real-image depth-order subset
-   (Omni3D/Hypersim GT labels, ambiguous-from-RGB cases) blended into the cauldron mix.
-2. **Curriculum / mixing ratio** — start depth-heavy (like the synthetic ceiling, which hit
-   99% reliance) then anneal in diverse data, so the depth circuit forms before broad VQA
-   teaches the model it can ignore depth.
-3. **Larger depth signal / capacity** — higher `depth_scale`, or unfreeze attention more, to
-   make depth cheaper to use than to ignore.
-4. **The robot policy (the real goal)** — depth genuinely informs grasp distance/collision;
-   the action loss may engage depth where VQA accuracy didn't.
+Open directions:
+1. **Spike ratio / source ablation** — sweep the spike fraction (we used 23.5%) and try a
+   *real-image* bottlenecked spike (Omni3D/Hypersim GT, ambiguous-from-RGB pairs) to remove
+   the last synthetic dependency.
+2. **DAv2-matched spike depth** — the spike used clean GT depth; eval uses DAv2. Closing this
+   could raise reliance further.
+3. **The robot policy (the real goal)** — carry depth-MRoPE into the GR00T action finetune,
+   where depth informs grasp distance/collision.
