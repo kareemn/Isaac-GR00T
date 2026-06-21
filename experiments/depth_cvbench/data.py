@@ -29,12 +29,10 @@ from PIL import Image
 from torch.utils.data import Dataset
 
 
-# Default system prompt — replace with the official Cosmos-Reason2 reasoning prompt from the
-# nvidia-cosmos/cosmos-reason2 examples when available.
-SYSTEM_PROMPT = (
-    "You are a careful visual reasoning assistant. Answer the multiple-choice question "
-    "about the image. Respond with the single correct option letter in parentheses."
-)
+# Generic system prompt — used for both free-form VQA training (the_cauldron) and CV-Bench
+# eval. For MC eval the option letter is read via the logit "The answer is (" continuation,
+# so no letter-specific instruction is needed here.
+SYSTEM_PROMPT = "You are a helpful visual assistant. Answer the question about the image."
 
 
 def build_messages(prompt: str, image: Image.Image):
@@ -52,12 +50,13 @@ def build_messages(prompt: str, image: Image.Image):
 
 
 def assistant_text(answer: str) -> str:
-    """SFT target. Short, ends in the option letter; keeps the model's answer format.
+    """SFT target = the free-form answer text (e.g. "Yes.", "Pitcher.").
 
-    ``answer`` is the option letter, with or without parentheses (e.g. "A" or "(A)").
+    Works for diverse VQA (the_cauldron) where answers are arbitrary strings. For
+    multiple-choice CV-Bench the answer would just be the letter; eval doesn't rely on a
+    specific target format (it forces "The answer is (" and reads A/B logits).
     """
-    letter = answer.strip().strip("()").strip()
-    return f"The answer is ({letter})."
+    return answer.strip()
 
 
 class DepthQADataset(Dataset):

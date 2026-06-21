@@ -65,6 +65,8 @@ def main():
     ap.add_argument("--model", default=DEFAULT_MODEL)
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     ap.add_argument("--overwrite", action="store_true")
+    ap.add_argument("--update-jsonl", action="store_true",
+                    help="Rewrite the input jsonl with depth_path filled for every row")
     args = ap.parse_args()
 
     os.makedirs(args.out_dir, exist_ok=True)
@@ -74,19 +76,26 @@ def main():
         rows = [json.loads(line) for line in f if line.strip()]
 
     seen = {}
-    for r in rows:
+    for i, r in enumerate(rows):
         img_path = r[args.image_key]
-        if img_path in seen:
-            continue
-        stem = os.path.splitext(os.path.basename(img_path))[0]
-        out_path = os.path.join(args.out_dir, f"{stem}.npy")
-        if args.overwrite or not os.path.exists(out_path):
-            depth = estimate_depth(
-                processor, model, Image.open(img_path).convert("RGB"), args.device
-            )
-            np.save(out_path, depth.astype(np.float32))
-        seen[img_path] = out_path
-        print(f"{img_path}\t{out_path}")
+        if img_path not in seen:
+            stem = os.path.splitext(os.path.basename(img_path))[0]
+            out_path = os.path.join(args.out_dir, f"{stem}.npy")
+            if args.overwrite or not os.path.exists(out_path):
+                depth = estimate_depth(
+                    processor, model, Image.open(img_path).convert("RGB"), args.device
+                )
+                np.save(out_path, depth.astype(np.float16))  # fp16: depth is min-max normalized
+            seen[img_path] = out_path
+        if args.update_jsonl:
+            r["depth_path"] = seen[img_path]
+        if (i + 1) % 1000 == 0:
+            print(f"{i + 1}/{len(rows)} ({len(seen)} unique)", flush=True)
+
+    if args.update_jsonl:
+        with open(args.images_jsonl, "w") as f:
+            for r in rows:
+                f.write(json.dumps(r) + "\n")
 
     print(f"# wrote {len(seen)} depth maps to {args.out_dir}", flush=True)
 
