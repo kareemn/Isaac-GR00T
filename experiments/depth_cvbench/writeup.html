@@ -68,12 +68,15 @@
     <b>TL;DR.</b> We add per-patch depth to the Qwen3-VL backbone by writing it into the
     <i>temporal</i> axis of its multi-axis rotary embedding (MRoPE) — a near-free, LoRA-trainable
     change, no new encoder or modality. The mechanism works (a depth-only task goes from chance to
-    98% purely on this channel). On the real CV-Bench 3D benchmark, depth-aware training plus a
-    depth-bottlenecked data spike gives a clean net win over the zero-shot base
-    (<span class="pos">+4.3</span> on Depth, <span class="pos">+12.2</span> on Distance).
-    <b>Crucially, the payoff scales with how much the task needs depth that the monocular image
-    doesn't already reveal</b> — when RGB already encodes the answer, the depth channel is mostly
-    redundant.
+    98% purely on this channel). On the real CV-Bench 3D benchmark the finetuned model beats the
+    zero-shot base — but <b>most of that gain is from finetuning, not depth</b>: with the depth
+    channel switched <i>off</i> at inference the same model still improves by ≈ +4.0 (Depth) / +10.5
+    (Distance) over base. To isolate depth itself we toggle it on a single trained model (depth
+    on − off): its true contribution is <b>small — <span class="pos">+0.3</span> (Depth) /
+    <span class="pos">+1.7</span> (Distance)</b>. <b>And that contribution scales with how much the
+    task needs depth the monocular image doesn't already reveal</b> — when RGB already encodes the
+    answer (as on CV-Bench), the depth channel is mostly redundant; it pays off under occlusion,
+    true metric distance, or robot grasping.
   </div>
 
   <h2>1 · Motivation</h2>
@@ -273,6 +276,9 @@
       <div class="track"><div class="fill" style="width:21.5%;background:var(--good)"></div></div>
       <span class="val">+4.3 pts</span></div>
   </div>
+  <p class="legend">This is the <i>total</i> finetuning effect, not depth alone — most of it
+  persists with depth switched off. The contribution of the depth signal itself is the on/off
+  ablation below (+0.3 / +1.7).</p>
 
   <h3>Does the model <i>rely</i> on depth at inference? (depth ON − OFF)</h3>
   <div class="bars">
