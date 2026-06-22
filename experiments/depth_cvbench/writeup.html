@@ -1,0 +1,342 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Depth-aware MRoPE for Cosmos-Reason2 — experiment write-up</title>
+<style>
+  :root{
+    --ink:#1a1f29; --muted:#5b6675; --line:#e3e8ef; --bg:#ffffff; --soft:#f6f8fb;
+    --accent:#2f6df0; --good:#1c8c4a; --bad:#c23b3b; --warn:#b5781b;
+    --chipbg:#eef3ff;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--ink);
+    font:16px/1.65 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;}
+  .wrap{max-width:860px;margin:0 auto;padding:48px 22px 96px;}
+  h1{font-size:30px;line-height:1.2;margin:0 0 6px;letter-spacing:-.01em}
+  h2{font-size:22px;margin:46px 0 12px;padding-top:14px;border-top:1px solid var(--line);letter-spacing:-.01em}
+  h3{font-size:17px;margin:26px 0 6px}
+  p{margin:12px 0}
+  .sub{color:var(--muted);font-size:15px;margin:0 0 4px}
+  code{background:var(--soft);border:1px solid var(--line);border-radius:5px;padding:.05em .4em;
+    font:13.5px/1.4 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+  .lede{font-size:17px;color:#2b3340;background:var(--soft);border:1px solid var(--line);
+    border-left:4px solid var(--accent);border-radius:8px;padding:16px 18px;margin:20px 0}
+  .muted{color:var(--muted)}
+  table{border-collapse:collapse;width:100%;margin:14px 0;font-size:14.5px}
+  th,td{padding:8px 10px;border-bottom:1px solid var(--line);text-align:right}
+  th:first-child,td:first-child{text-align:left}
+  thead th{border-bottom:2px solid #cdd6e2;font-weight:600;color:#33405a}
+  tbody tr:hover{background:var(--soft)}
+  td.best{font-weight:700;color:var(--good)}
+  .pos{color:var(--good);font-weight:600}
+  .neg{color:var(--bad);font-weight:600}
+  .neu{color:var(--muted);font-weight:600}
+  .tag{display:inline-block;font-size:12px;font-weight:600;color:#2647a0;background:var(--chipbg);
+    border:1px solid #d7e1fb;border-radius:999px;padding:1px 9px;margin-right:6px;vertical-align:middle}
+  .callout{border:1px solid #f0dfc0;background:#fdf7ec;border-left:4px solid var(--warn);
+    border-radius:8px;padding:16px 18px;margin:22px 0}
+  .callout h3{margin-top:0;color:#8a5a12}
+  .step{border:1px solid var(--line);border-radius:10px;padding:4px 18px 14px;margin:16px 0;background:#fff}
+  .step .lbl{font-size:12.5px;color:var(--muted);margin:14px 0 2px;text-transform:uppercase;letter-spacing:.04em;font-weight:600}
+  .bars{margin:10px 0 4px}
+  .bar-row{display:grid;grid-template-columns:150px 1fr 64px;align-items:center;gap:10px;margin:5px 0}
+  .bar-row .nm{font-size:13.5px;color:#33405a}
+  .track{background:var(--soft);border:1px solid var(--line);border-radius:6px;height:20px;position:relative;overflow:hidden}
+  .fill{height:100%;border-radius:5px 0 0 5px}
+  .bar-row .val{font-size:13px;text-align:right;color:#33405a;font-variant-numeric:tabular-nums}
+  .legend{font-size:12.5px;color:var(--muted);margin:4px 0 0}
+  figure{margin:18px 0;text-align:center}
+  figcaption{font-size:13px;color:var(--muted);margin-top:8px}
+  .schematic{width:100%;max-width:760px;height:auto}
+  ul{margin:10px 0;padding-left:22px} li{margin:5px 0}
+  footer{margin-top:54px;border-top:1px solid var(--line);padding-top:16px;color:var(--muted);font-size:13.5px}
+  .grid2{display:grid;grid-template-columns:1fr 1fr;gap:18px}
+  @media(max-width:680px){.grid2{grid-template-columns:1fr}.bar-row{grid-template-columns:110px 1fr 56px}}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <p class="sub">Isaac GR00T · vision-language backbone</p>
+  <h1>Depth-aware MRoPE for Cosmos-Reason2</h1>
+  <p class="sub">Making a pretrained VLM depth-aware by smuggling per-patch depth into a spare
+  rotary-position axis — and what three training iterations taught us about when that helps.</p>
+
+  <div class="lede">
+    <b>TL;DR.</b> We add per-patch depth to the Qwen3-VL backbone by writing it into the
+    <i>temporal</i> axis of its multi-axis rotary embedding (MRoPE) — a near-free, LoRA-trainable
+    change, no new encoder or modality. The mechanism works (a depth-only task goes from chance to
+    98% purely on this channel). On the real CV-Bench 3D benchmark, depth-aware training plus a
+    depth-bottlenecked data spike gives a clean net win over the zero-shot base
+    (<span class="pos">+4.3</span> on Depth, <span class="pos">+12.2</span> on Distance).
+    <b>Crucially, the payoff scales with how much the task needs depth that the monocular image
+    doesn't already reveal</b> — when RGB already encodes the answer, the depth channel is mostly
+    redundant.
+  </div>
+
+  <h2>1 · Motivation</h2>
+  <p>Robot policies (the eventual target — GR00T is a vision-language-action model) lean heavily on
+  depth: grasp distance, reach, collision geometry. But the backbone, NVIDIA's
+  <b>Cosmos-Reason2-2B</b> (a Qwen3-VL reasoning VLM), sees only RGB. We wanted the cheapest possible
+  way to make it <i>depth-aware</i>: no second vision tower, no new input modality, no full
+  re-pretrain — ideally something a small LoRA adapter can learn, so it composes with the existing
+  finetuning recipe.</p>
+
+  <h2>2 · Method — depth in a spare rotary axis</h2>
+  <p>Qwen3-VL positions tokens with <b>interleaved MRoPE</b>: the per-head rotary frequency budget
+  (<code>head_dim/2 = 64</code> pairs) is split across <b>three</b> position axes — temporal (T),
+  height (H), width (W) — via <code>mrope_section = [24, 20, 20]</code>. Text tokens set T=H=W=position
+  (ordinary 1-D RoPE); image patches get a 2-D (H,W) grid.</p>
+
+  <p><b>The key observation:</b> for image patches the <b>temporal axis is heavily underused</b>, so
+  there is spare capacity to repurpose. Within a frame all patches share a single temporal index (in
+  Qwen3-VL a frame's patches get <code>t_index = 0</code> plus the block's base offset — the same
+  offset H/W already carry), and the T axis exists only to <i>separate frames</i>. We use very few
+  frames — often a single image, or a handful of camera views — so T only ever needs a small number of
+  distinct, coarsely-spaced values out of a large positional range. <b>We don't need many T's, so we
+  can afford to spend part of that range encoding per-patch depth.</b> For single-image inputs it is
+  entirely free; for video it is a small, affordable trade against frame ordering (which needs only
+  coarse temporal values, leaving the rest of the range for depth). H, W, text positions,
+  <code>mrope_section</code>, and every model weight are untouched, and feeding depth&nbsp;=&nbsp;0
+  reproduces the baseline exactly. Because the interleaving spreads T across the <i>full</i> frequency
+  spectrum, depth gets a genuine multi-scale encoding rather than one narrow band.</p>
+
+  <figure>
+    <svg class="schematic" viewBox="0 0 760 250" xmlns="http://www.w3.org/2000/svg" role="img"
+         aria-label="Depth injection schematic">
+      <style>
+        .bx{fill:#fff;stroke:#cdd6e2;stroke-width:1.5;rx:8}
+        .t{font:13px -apple-system,Segoe UI,Roboto,sans-serif;fill:#33405a}
+        .tb{font:13px -apple-system,Segoe UI,Roboto,sans-serif;fill:#1a1f29;font-weight:700}
+        .ts{font:11px -apple-system,Segoe UI,Roboto,sans-serif;fill:#5b6675}
+        .ar{stroke:#9aa7b8;stroke-width:1.6;fill:none;marker-end:url(#a)}
+        .axT{fill:#2f6df0}.axH{fill:#1c8c4a}.axW{fill:#b5781b}
+      </style>
+      <defs><marker id="a" markerWidth="9" markerHeight="9" refX="7" refY="3" orient="auto">
+        <path d="M0,0 L7,3 L0,6 Z" fill="#9aa7b8"/></marker></defs>
+
+      <rect class="bx" x="8" y="40" width="120" height="64"/>
+      <text class="tb" x="68" y="66" text-anchor="middle">RGB frame</text>
+      <text class="ts" x="68" y="86" text-anchor="middle">+ DAv2 depth</text>
+
+      <path class="ar" d="M132 72 L168 72"/>
+
+      <rect class="bx" x="170" y="40" width="120" height="64"/>
+      <text class="tb" x="230" y="60" text-anchor="middle">patchify</text>
+      <text class="ts" x="230" y="78" text-anchor="middle">h×w tokens</text>
+      <text class="ts" x="230" y="94" text-anchor="middle">pool depth → grid</text>
+
+      <path class="ar" d="M294 72 L330 72"/>
+
+      <rect class="bx" x="332" y="26" width="200" height="92"/>
+      <text class="tb" x="432" y="46" text-anchor="middle">per-token positions</text>
+      <text class="t" x="350" y="72"><tspan class="axT" font-weight="700">T</tspan> = depth&nbsp;(spare axis)</text>
+      <text class="t" x="350" y="92"><tspan class="axH" font-weight="700">H</tspan> = row&nbsp;&nbsp;
+        <tspan class="axW" font-weight="700">W</tspan> = col</text>
+
+      <path class="ar" d="M536 72 L572 72"/>
+
+      <rect class="bx" x="574" y="40" width="178" height="64"/>
+      <text class="tb" x="663" y="60" text-anchor="middle">interleaved MRoPE</text>
+      <text class="ts" x="663" y="78" text-anchor="middle">T spread across full</text>
+      <text class="ts" x="663" y="94" text-anchor="middle">frequency spectrum</text>
+
+      <text class="ts" x="380" y="150" text-anchor="middle">frequency pairs (head_dim/2 = 64):</text>
+      <g>
+        <rect x="300" y="162" width="9" height="16" class="axT"/><rect x="310" y="162" width="9" height="16" class="axH"/>
+        <rect x="320" y="162" width="9" height="16" class="axW"/><rect x="330" y="162" width="9" height="16" class="axT"/>
+        <rect x="340" y="162" width="9" height="16" class="axH"/><rect x="350" y="162" width="9" height="16" class="axW"/>
+        <rect x="360" y="162" width="9" height="16" class="axT"/><rect x="370" y="162" width="9" height="16" class="axH"/>
+        <rect x="380" y="162" width="9" height="16" class="axW"/><rect x="390" y="162" width="9" height="16" class="axT"/>
+        <rect x="400" y="162" width="9" height="16" class="axH"/><rect x="410" y="162" width="9" height="16" class="axW"/>
+        <rect x="420" y="162" width="9" height="16" class="axT"/><rect x="430" y="162" width="9" height="16" class="axT"/>
+      </g>
+      <text class="ts" x="300" y="206"><tspan class="axT" font-weight="700">■</tspan> temporal → depth
+        &nbsp;&nbsp;<tspan class="axH" font-weight="700">■</tspan> height
+        &nbsp;&nbsp;<tspan class="axW" font-weight="700">■</tspan> width</text>
+    </svg>
+    <figcaption>Per-patch depth occupies the largely-spare temporal coordinate of image tokens;
+    everything else is unchanged.</figcaption>
+  </figure>
+
+  <h3>Depth pipeline & training</h3>
+  <ul>
+    <li><b>Depth source:</b> Depth Anything V2 (relative/disparity) → average-pool to the LLM token
+      grid → per-image min-max normalize → integer offset on the temporal coordinate
+      (<code>depth_scale = 64</code>).</li>
+    <li><b>Training:</b> LoRA on <code>q/k/v/o</code> + MLP (rank 32 / α 64) over the full generative
+      model; base frozen. 2× RTX 3090.</li>
+    <li><b>Evaluation:</b> single forward, append <code>"The answer is ("</code> and compare the
+      next-token logits of the option letters. The <b>depth on/off ablation</b> runs the very same
+      adapter with the depth channel zeroed — isolating how much the model <i>relies</i> on depth at
+      inference.</li>
+  </ul>
+
+  <h2>3 · Setup</h2>
+  <p>Backbone <b>Cosmos-Reason2-2B</b>. Benchmark <b>CV-Bench 3D</b> (NYU-VisionX): two 600-question
+  multiple-choice tasks — <b>Depth</b> ("which object is closer to the camera?") and <b>Distance</b>
+  ("which is closer to a reference?"), scored by accuracy. Three arms:</p>
+  <ul>
+    <li><span class="tag">A</span> zero-shot base, no depth — the bar to beat.</li>
+    <li><span class="tag">B</span> finetuned, <b>no</b> depth — isolates the effect of finetuning.</li>
+    <li><span class="tag">C</span> finetuned, depth <b>on</b> — the treatment. <code>C−B</code> attributes
+      gains to depth; <code>C−A</code> is the net win over baseline.</li>
+  </ul>
+  <p class="muted">Note: v1 used a multiple-choice system prompt; v2/v3 use a generic one (base reads
+  0.910 vs 0.895 on Depth as a result). Compare arms <i>within</i> an iteration.</p>
+
+  <h2>4 · Three iterations</h2>
+
+  <div class="step">
+    <p class="lbl">v1 — does the mechanism even work?</p>
+    <h3>Synthetic, depth-only probe</h3>
+    <p><b>Intuition:</b> before anything else, can the model <i>read</i> depth from this repurposed
+    axis at all? Build a toy task where the answer is determined <i>only</i> by depth (flat boxes,
+    no usable RGB cue), so any success must come from the depth channel.</p>
+    <p><b>Result:</b> on held-out synthetic data the depth-on model scores <b>0.992</b> vs
+    <b>0.542</b> with depth zeroed — near-perfect, and chance without it. The mechanism is real.</p>
+    <p><b>But:</b> training on toy flat-box images <b>wrecked</b> the model on real photos —
+    on CV-Bench the no-depth finetune fell <span class="neg">−21.7</span> below the base
+    (catastrophic forgetting). Net: no win. <b>Takeaway:</b> the channel works; the <i>data</i> was the
+    problem.</p>
+  </div>
+
+  <div class="step">
+    <p class="lbl">v2 — fix forgetting with diverse real data</p>
+    <h3>~26k diverse VQA (the_cauldron), depth via DAv2</h3>
+    <p><b>Intuition:</b> toy images destroyed real-image features; train on a broad mix of real
+    visual-reasoning questions so the model keeps its general ability.</p>
+    <p><b>Result:</b> forgetting <b>resolved</b> — the no-depth finetune now <i>improves</i> on the
+    base (<span class="pos">+1.3</span> Depth, <span class="pos">+8.5</span> Distance). We beat the
+    baseline.</p>
+    <p><b>But:</b> depth was <b>ignored</b> — the on/off ablation moved the score by
+    <span class="neu">0.0</span> (Depth) / <span class="neg">−1.2</span> (Distance), and the depth and
+    no-depth models reached identical training loss. <b>Why:</b> on real photos the depth-order answer
+    is already present in the RGB (perspective, size, occlusion) — indeed DAv2 <i>derives</i> depth
+    from that same RGB — so the network never needed the extra channel. <b>Takeaway:</b> diversity
+    fixes forgetting but removes the pressure to use depth.</p>
+  </div>
+
+  <div class="step">
+    <p class="lbl">v3 — make the model actually need depth</p>
+    <h3>Diverse mix + 23.5% depth-bottlenecked spike (~34k)</h3>
+    <p><b>Intuition:</b> keep the diverse majority (no forgetting) but blend in a minority of the v1
+    synthetic depth-only examples, where ignoring depth is impossible. The spike forces the depth
+    circuit to form; the diverse data keeps the model healthy.</p>
+    <p><b>Result:</b> the model now <b>uses</b> depth — on/off reliance flips positive
+    (<span class="pos">+0.3</span> Depth, <span class="pos">+1.7</span> Distance) — and we get a clean
+    <b>net win over the base</b>: <span class="pos">+4.3</span> (Depth), <span class="pos">+12.2</span>
+    (Distance). The depth arm even reaches lower training loss than the no-depth arm
+    (0.29 vs 0.37): the spike examples are simply unsolvable without depth.</p>
+  </div>
+
+  <h2>5 · Results</h2>
+
+  <p class="muted">CV-Bench 3D accuracy (600 questions per task). <span class="tag">C</span> shown both
+  with depth on and, in the ablation row, with depth zeroed.</p>
+
+  <div class="grid2">
+    <div>
+      <h3>Depth task</h3>
+      <table>
+        <thead><tr><th>arm</th><th>v2</th><th>v3</th></tr></thead>
+        <tbody>
+          <tr><td>A · base, no depth</td><td>0.895</td><td>0.895</td></tr>
+          <tr><td>B · finetuned, no depth</td><td>0.908</td><td>0.907</td></tr>
+          <tr><td>C · finetuned, depth ON</td><td>0.915</td><td class="best">0.938</td></tr>
+          <tr><td class="muted">C · depth OFF (ablation)</td><td class="muted">0.915</td><td class="muted">0.935</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <div>
+      <h3>Distance task</h3>
+      <table>
+        <thead><tr><th>arm</th><th>v2</th><th>v3</th></tr></thead>
+        <tbody>
+          <tr><td>A · base, no depth</td><td>0.737</td><td>0.737</td></tr>
+          <tr><td>B · finetuned, no depth</td><td>0.822</td><td>0.790</td></tr>
+          <tr><td>C · finetuned, depth ON</td><td>0.805</td><td class="best">0.858</td></tr>
+          <tr><td class="muted">C · depth OFF (ablation)</td><td class="muted">0.817</td><td class="muted">0.842</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  <h3>Net win over baseline (C − A), v3</h3>
+  <div class="bars">
+    <div class="bar-row"><span class="nm">Distance</span>
+      <div class="track"><div class="fill" style="width:61%;background:var(--good)"></div></div>
+      <span class="val">+12.2 pts</span></div>
+    <div class="bar-row"><span class="nm">Depth</span>
+      <div class="track"><div class="fill" style="width:21.5%;background:var(--good)"></div></div>
+      <span class="val">+4.3 pts</span></div>
+  </div>
+
+  <h3>Does the model <i>rely</i> on depth at inference? (depth ON − OFF)</h3>
+  <div class="bars">
+    <div class="bar-row"><span class="nm">v3 Distance</span>
+      <div class="track"><div class="fill" style="width:3.4%;background:var(--good)"></div></div>
+      <span class="val pos">+1.7</span></div>
+    <div class="bar-row"><span class="nm">v3 Depth</span>
+      <div class="track"><div class="fill" style="width:0.6%;background:var(--good)"></div></div>
+      <span class="val pos">+0.3</span></div>
+    <div class="bar-row"><span class="nm">v2 Distance</span>
+      <div class="track"><div class="fill" style="width:2.4%;background:var(--bad);
+        margin-left:auto;border-radius:0 5px 5px 0"></div></div>
+      <span class="val neg">−1.2</span></div>
+    <div class="bar-row"><span class="nm">v2 Depth</span>
+      <div class="track"></div><span class="val neu">0.0</span></div>
+    <div class="bar-row"><span class="nm">synthetic (v3 model)</span>
+      <div class="track"><div class="fill" style="width:95%;background:var(--accent)"></div></div>
+      <span class="val pos">+47.3</span></div>
+  </div>
+  <p class="legend">Bars are scaled to the synthetic reference (+47.3). The same v3 model that barely
+  needs depth on real photos collapses from 0.980 → 0.507 when depth is removed on a depth-only task.</p>
+
+  <div class="callout">
+    <h3>⚠ The result depends on how depth-bottlenecked the task is</h3>
+    <p>The single most important takeaway. The v3 depth circuit is <b>strong</b>: on a synthetic task
+    where depth is the only cue, removing it drops accuracy <b>0.980 → 0.507</b> — a
+    <b>+47.3-point</b> reliance. On CV-Bench the same model's reliance is only
+    <b>+0.3 / +1.7</b>. The circuit didn't get weaker; the <i>task</i> changed.</p>
+    <p>On natural monocular images the depth-order answer is largely <b>already in the RGB</b> (size,
+    perspective, occlusion) — and the DAv2 depth we inject is itself <i>estimated from that RGB</i>, so
+    it carries little the vision encoder hasn't already extracted. The depth channel only changes the
+    answer on the minority of cases where the monocular view is genuinely ambiguous.</p>
+    <p><b>Therefore:</b> depth-MRoPE's inference-time value scales with how much the downstream task
+    requires depth that is <i>not</i> recoverable from a single RGB view — heavy occlusion, true metric
+    distance, or precise robot grasping. On benchmarks a strong VLM can already solve monocularly, the
+    marginal benefit is small even when the mechanism is fully functional.</p>
+    <p class="muted">Subtlety: <code>C−B</code> (+3.2 / +6.8 in v3) is larger than the on/off ablation
+    because it mixes two effects — a <i>training-time</i> representation gain (training with depth makes
+    the model better even with depth later removed: C-off already beats B) <b>plus</b> the
+    <i>inference-time</i> reliance. Only the ablation isolates the latter.</p>
+  </div>
+
+  <h2>6 · Conclusion & next steps</h2>
+  <p>Depth-aware MRoPE is a validated, cheap, LoRA-trainable way to give a pretrained VLM a depth
+  channel — no new encoder, no architecture change, baseline-preserving when depth is off. With
+  diverse data (to avoid forgetting) plus a depth-bottlenecked spike (to force the channel into use),
+  it delivers a real net gain on CV-Bench 3D. Its leverage is greatest exactly where monocular RGB
+  falls short.</p>
+  <ul>
+    <li>Match the spike's depth distribution to the estimator used at test time (train on DAv2, not
+      clean ground-truth) and sweep the spike ratio.</li>
+    <li>Replace the synthetic spike with a real-image, genuinely-ambiguous-from-RGB subset.</li>
+    <li>Carry depth-MRoPE into the GR00T robot-policy finetune — the real target, where depth informs
+      grasp distance and collision and the monocular view is often insufficient.</li>
+  </ul>
+
+  <footer>
+    Reproducible scripts, per-iteration commands, and the raw numbers live in
+    <code>experiments/depth_cvbench/</code> (<code>RESULTS.md</code>, <code>depth_mrope.py</code>,
+    <code>make_cauldron_data.py</code>, <code>make_mixed_data.py</code>, <code>train_lora.py</code>,
+    <code>eval_arms.py</code>). Backbone: nvidia/Cosmos-Reason2-2B · Benchmark: nyu-visionx/CV-Bench 3D
+    · Depth: Depth-Anything-V2-Large · Hardware: 2× RTX 3090.
+  </footer>
+
+</div>
+</body>
+</html>

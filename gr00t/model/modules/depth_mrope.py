@@ -17,12 +17,14 @@
 
 Qwen3-VL uses interleaved MRoPE that partitions the per-head frequency budget
 (``head_dim/2`` pairs) across three position axes: temporal (T), height (H) and
-width (W). For *image* patches the temporal axis is dead weight: the stock
-``Qwen3VLModel.get_rope_index`` assigns ``t_index = 0`` to every patch of a frame
-(``llm_grid_t`` is always 1) and then adds the block base offset that the H and W
-coordinates already carry. Overwriting the temporal coordinate of image tokens
-therefore removes no spatial or ordering signal, while handing depth a genuine
-multi-scale encoding (T owns the largest, fully-interleaved share of the spectrum).
+width (W). For *image* patches the temporal axis is heavily underused: within a frame
+the stock ``Qwen3VLModel.get_rope_index`` gives every patch ``t_index = 0`` plus the
+block base offset that H and W already carry, and T exists only to separate frames.
+Since we use very few frames (often one), T only needs a small number of coarsely-spaced
+values out of a large positional range, leaving spare capacity. We spend that spare range
+on per-patch depth: for single-image inputs it is free; for video it is a small trade
+against frame ordering. Depth lands on the temporal coordinate of image tokens only, and
+the interleaving hands it a genuine multi-scale encoding (T spans the full spectrum).
 
 This module computes depth-aware ``position_ids`` by wrapping the stock
 ``get_rope_index`` and adding a per-token depth offset onto the temporal row of
