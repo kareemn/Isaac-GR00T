@@ -135,6 +135,11 @@ class Gr00tN1d7DataCollator:
         model_name: str,
         model_type: str = "qwen",
         transformers_loading_kwargs: dict = {},
+        use_depth_mrope: bool = False,
+        depth_min: float = 0.2,
+        depth_max: float = 5.0,
+        depth_scale: float = 32.0,
+        depth_mode: str = "inverse",
     ):
         ### We need to use the same processor for padding input ids and concat
         self.processor = build_processor(model_name, transformers_loading_kwargs)
@@ -142,6 +147,11 @@ class Gr00tN1d7DataCollator:
         self.processor.tokenizer.padding_side = "left"
         self.model_type = model_type
         self.model_name = model_name
+        self.use_depth_mrope = use_depth_mrope
+        self.depth_min = depth_min
+        self.depth_max = depth_max
+        self.depth_scale = depth_scale
+        self.depth_mode = depth_mode
 
     def __call__(self, features: list[Dict[str, Any]]) -> BatchFeature:
         batch = {}
@@ -153,12 +163,15 @@ class Gr00tN1d7DataCollator:
                 # Handle vlm_content specially - extract text and images
                 text_list = []
                 image_inputs = []
+                depth_inputs = []
                 for v in values:
                     curr_text_list = [v["text"]]
 
                     text_list += curr_text_list
                     curr_image_inputs = v["images"]
                     image_inputs += curr_image_inputs
+                    if self.use_depth_mrope and v.get("depth") is not None:
+                        depth_inputs += list(v["depth"])
 
                 vlm_inputs = self.processor(
                     text=text_list,
@@ -168,6 +181,11 @@ class Gr00tN1d7DataCollator:
                 )
                 for k, v in vlm_inputs.items():
                     batch[k] = v
+
+                if depth_inputs:
+                    batch["depth_token_pos"] = self._build_depth_token_pos(
+                        depth_inputs, vlm_inputs["image_grid_thw"]
+                    )
             elif key in (
                 "pixel_values",
                 "image_grid_thw",
@@ -179,6 +197,21 @@ class Gr00tN1d7DataCollator:
                 # state, state_mask, action and action_mask - stack to form batch dimension
                 batch[key] = torch.from_numpy(np.stack(values))
         return BatchFeature(data={"inputs": batch})
+
+    def _build_depth_token_pos(self, depth_inputs, image_grid_thw):
+        """Pool/normalize depth maps into per-image-token temporal-axis offsets."""
+        from gr00t.model.modules.depth_mrope import build_depth_token_pos
+
+        merge_size = getattr(self.processor.image_processor, "merge_size", 2)
+        return build_depth_token_pos(
+            depth_inputs,
+            image_grid_thw,
+            spatial_merge_size=merge_size,
+            depth_min=self.depth_min,
+            depth_max=self.depth_max,
+            depth_scale=self.depth_scale,
+            mode=self.depth_mode,
+        )
 
     def __str__(self):
         return f"Gr00tN1d7DataCollator(model_name={self.model_name}, model_type={self.model_type})"

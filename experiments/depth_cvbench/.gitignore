@@ -1,0 +1,8 @@
+# Generated artifacts — regenerable from fixed seeds via the commands in RESULTS.md.
+data_syn/
+data_syn12k/
+smoke_data/
+runs/
+depths/
+*.npy
+.history/
